@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 # ---- Test environment: temp DB, test admin token, never touches ./aci.db ----
-ROOT = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _tmp = tempfile.mkdtemp()
 os.makedirs(os.path.join(_tmp, "static"))  # main.py mounts ./static at import time
 os.environ["ADMIN_TOKEN"] = "test-admin-token"
