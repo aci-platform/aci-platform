@@ -1,3 +1,6 @@
+
+[Watch the 35-second demo video here] https://streamable.com/cdlbrl
+
 # ACI: Agentic Control Interface
 
 ACI is a provider-independent spending-authority layer for AI agents. It gives developers and finance teams deterministic spend controls, atomic budget locks, and single-use virtual cards for autonomous agents.
