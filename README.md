@@ -1,5 +1,5 @@
 
-[Watch the 35-second demo video here] https://streamable.com/cdlbrl
+[Watch the 35-second demo here](https://www.loom.com/share/1a594289757a4b63a75396c72450c1fc)
 
 # ACI: Agentic Control Interface
 
