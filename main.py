@@ -1,4 +1,5 @@
 import os
+import httpx
 import re
 import uuid
 import time
@@ -84,6 +85,24 @@ def hash_ip(ip: str) -> str:
 
 def utcnow():
     return datetime.now(timezone.utc)
+
+def send_slack_alert(agent_name: str, amount: float, merchant: str, category: str, decision: str, reason: str):
+    slack_url = os.getenv("SLACK_WEBHOOK_URL")
+    if not slack_url:
+        return
+    
+    emoji = "✅" if decision == "ALLOW" else "⚠️" if decision == "REVIEW" else "🛑"
+    title = "Agent Spent Money" if decision == "ALLOW" else "Human Review Needed" if decision == "REVIEW" else "Agent Blocked"
+    
+    text = f"{emoji} *{title}*\n*Agent:* {agent_name}\n*Amount:* £{amount:.2f}\n*Merchant:* {merchant}\n*Category:* {category}"
+    if decision != "ALLOW":
+        text += f"\n*Reason:* {reason.replace('_', ' ')}"
+        
+    try:
+        import threading
+        threading.Thread(target=httpx.post, args=(slack_url,), kwargs={"json": {"text": text}}).start()
+    except Exception as e:
+        logger.error(f"Slack alert failed: {e}")
 
 
 def parse_view_since(value: Optional[str]) -> Optional[datetime]:
@@ -422,6 +441,8 @@ def evaluate_policy(agent: Agent, request: AuthRequest):
         return "REVIEW", "REQUIRES_HUMAN_APPROVAL"
     return "ALLOW", "WITHIN_POLICY"
 
+    
+
 
 def reserve_budget(db: Session, agent_id: str, amount: float) -> bool:
     """Atomic check-and-increment. Two concurrent requests cannot both pass."""
@@ -728,6 +749,10 @@ def authorize_purchase(
         )
         if not created:
             return replay_response(row)
+
+        send_slack_alert(agent.name, request.amount, request.merchant, request.category, decision, reason)
+
+        
         body = {"decision": decision, "reason": reason, "evidence_id": decision_id}
         if decision == "REVIEW":
             body["review_status"] = "PENDING"
@@ -775,6 +800,10 @@ def authorize_purchase(
     )
     if not created:
         return replay_response(row)
+
+    send_slack_alert(agent.name, request.amount, request.merchant, request.category, "ALLOW", reason)
+
+    
 
     return {
         "decision": "ALLOW",
