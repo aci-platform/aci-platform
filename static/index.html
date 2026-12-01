@@ -14,7 +14,7 @@
 
         <!-- Sandbox banner -->
         <div class="text-xs text-amber-300 bg-amber-400/10 border border-amber-400/20 rounded-lg px-4 py-2">
-            <strong>Sandbox environment.</strong> Cards issued here are mock cards with no real funds. Data may be reset at any time.
+            <strong>Sandbox environment.</strong> Cards issued here are test cards with no real funds. Data may be reset at any time.
         </div>
 
         <!-- Header -->
@@ -361,13 +361,14 @@
         }
 
         async function clearLedger() {
-            if (!confirm('Are you sure you want to delete all transaction history? This cannot be undone.')) return;
-            
-            const res = await adminFetch('/api/ledger', { method: 'DELETE' });
+            if (!confirm('Delete all transaction history? This cannot be undone and it resets the activity counts. Approvals still waiting for a decision are kept.')) return;
+
+            const res = await adminFetch('/api/ledger?confirm=yes', { method: 'DELETE' });
             if (res.ok) {
-                toast('Ledger history cleared.');
-                fetchData(); 
-            } else {
+                const data = await res.json().catch(() => ({}));
+                toast(`Ledger history cleared (${data.deleted ?? 0} entries removed).`);
+                fetchData();
+            } else if (res.status !== 401) {
                 toast('Failed to clear ledger.', true);
             }
         }
@@ -413,6 +414,10 @@
 
             if (!payload.allowed_merchants.length || !payload.allowed_categories.length) {
                 toast('Add at least one merchant and one category.', true);
+                return;
+            }
+            if (payload.max_transaction > payload.monthly_limit) {
+                toast('Max transaction cannot be greater than the monthly budget.', true);
                 return;
             }
 
