@@ -84,8 +84,15 @@
                         <input type="text" id="categories" value="toner, office_supplies" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500" required>
                     </div>
                     <div>
-                        <label class="block text-xs font-medium text-slate-400 mb-1">Require approval over (£)</label>
-                        <input type="number" step="any" min="0" id="approval" value="100" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500" required>
+                        <label class="block text-xs font-medium text-slate-400 mb-1">Agent Autonomy Level</label>
+                        <select id="autonomy_level" onchange="toggleCustomLimit()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500" required>
+                            <option value="1">Level 1 — Full Human Control (Approve every spend)</option>
+                            <option value="2" selected>Level 2 — Guided Autonomy (Auto-approve under £100)</option>
+                            <option value="3">Level 3 — High Autonomy (Auto-approve under £500)</option>
+                            <option value="custom">Custom Threshold...</option>
+                        </select>
+                        <input id="custom_approval" type="number" step="any" placeholder="Enter custom limit (£)" class="hidden mt-2 w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500" />
+                        <p class="text-[10px] text-slate-500 mt-1">ACI enforces deterministic Postgres locks and Slack gates based on trust tier.</p>
                     </div>
 
                     <button type="submit" class="w-full bg-blue-600 hover:bg-blue-500 text-white font-medium py-2 rounded-lg text-sm transition-colors mt-2">
@@ -214,6 +221,11 @@
         // ------------------------------------------------------------------
         // UI
         // ------------------------------------------------------------------
+        function toggleCustomLimit() {
+            const isCustom = document.getElementById('autonomy_level').value === 'custom';
+            document.getElementById('custom_approval').classList.toggle('hidden', !isCustom);
+        }
+
         function toggleLedger() {
             document.getElementById('ledgerContainer').classList.toggle('hidden');
             document.getElementById('ledgerChevron').classList.toggle('rotate-180');
@@ -403,13 +415,20 @@
         document.getElementById('agentForm').addEventListener('submit', async (e) => {
             e.preventDefault();
             const split = id => document.getElementById(id).value.split(',').map(s => s.trim()).filter(Boolean);
+            
+            const autonomy = document.getElementById('autonomy_level').value;
+            let approvalLimit = 0;
+            if (autonomy === '2') approvalLimit = 100;
+            else if (autonomy === '3') approvalLimit = 500;
+            else if (autonomy === 'custom') approvalLimit = parseFloat(document.getElementById('custom_approval').value) || 0;
+
             const payload = {
                 name: document.getElementById('name').value.trim(),
                 max_transaction: parseFloat(document.getElementById('max_tx').value),
                 monthly_limit: parseFloat(document.getElementById('monthly_limit').value),
                 allowed_merchants: split('merchants'),
                 allowed_categories: split('categories'),
-                require_approval_over: parseFloat(document.getElementById('approval').value),
+                require_approval_over: approvalLimit,
             };
 
             if (!payload.allowed_merchants.length || !payload.allowed_categories.length) {
