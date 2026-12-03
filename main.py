@@ -298,7 +298,11 @@ def get_db():
 
 
 def require_admin(request: Request, x_admin_token: str = Header(None)):
-    if not secrets.compare_digest(x_admin_token or "", ADMIN_TOKEN):
+    # .strip() removes accidental spaces, .encode() handles weird characters
+    provided = (x_admin_token or "").strip().encode("utf-8")
+    expected = ADMIN_TOKEN.strip().encode("utf-8")
+    
+    if not secrets.compare_digest(provided, expected):
         # Only failures count, so brute-forcing the token gets throttled.
         enforce_rate_limit(f"adminfail:{client_ip(request)}", ADMIN_FAILS_PER_MINUTE, 60,
                            "Too many failed attempts")
