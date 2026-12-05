@@ -371,7 +371,7 @@ def test_contract_requires_agent_key(client):
 
 
 def test_clear_request_becomes_a_proposed_contract(client):
-    _, h = make_agent(client)
+    _, h = make_agent(client, approval_over=0)
     r = propose(client, h, "Buy toner on Amazon under £15")
     assert r.status_code == 201
     body = r.json()

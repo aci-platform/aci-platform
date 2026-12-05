@@ -991,7 +991,8 @@ def create_contract(
     db: Session = Depends(get_db),
 ):
     """Turn a task request into a proposed contract. Always answers 201 with a status:
-    PROPOSED (waiting for the user to confirm), NEEDS_CLARIFICATION, or REJECTED."""
+    PROPOSED (waiting for the user to confirm), CONFIRMED (auto-approved by the agent's
+    autonomy level), NEEDS_CLARIFICATION, or REJECTED."""
     response.headers["Cache-Control"] = "no-store"
     remaining = max(0.0, (agent.monthly_limit or 0.0) - (agent.spend_this_month or 0.0))
     proposal = propose_contract(
@@ -1017,6 +1018,20 @@ def create_contract(
         warnings=proposal.warnings,
         expires_at=proposal.expires_at,
     )
+    # Autonomy levels: the dashboard stores them as the agent's approval threshold
+    # (Level 1 = 0, Level 2 = 100, Level 3 = 500, or a custom value). A valid contract at or
+    # under the threshold is confirmed by policy; anything above it waits for a human.
+    # The merchant, max-transaction and budget checks inside propose_contract still applied.
+    if (
+        proposal.status == PROPOSED
+        and proposal.amount_cents
+        and proposal.amount_cents / 100 <= (agent.require_approval_over or 0.0)
+    ):
+        row.status = CONFIRMED
+        row.confirmed_at = utcnow()
+        row.reason = "AUTO_APPROVED_BY_POLICY"
+        logger.info("Contract %s auto-approved by policy (threshold %.2f)",
+                    row.id, agent.require_approval_over or 0.0)
     db.add(row)
     db.commit()
     db.refresh(row)
