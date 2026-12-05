@@ -330,3 +330,108 @@ def test_ledger_view_since_filters_the_display_only(client, monkeypatch):
     # ...but nothing is deleted: an invalid value is ignored and the history is back
     monkeypatch.setenv("LEDGER_VIEW_SINCE", "not a date")
     assert len(client.get("/api/ledger", headers=ADMIN).json()) > 0
+
+
+# ------------------------------------------------------------ clearing the ledger
+
+def test_clear_ledger_requires_admin_and_confirmation(client):
+    assert client.delete("/api/ledger").status_code == 401
+    assert client.delete("/api/ledger?confirm=yes").status_code == 401
+    assert client.delete("/api/ledger", headers=ADMIN).status_code == 400
+
+
+def test_clear_ledger_deletes_history_but_keeps_open_reviews(client):
+    _, h = make_agent(client, approval_over=50)
+    allow_resp = authorize(client, h, amount=10).json()
+    assert allow_resp["decision"] == "ALLOW"
+    allow_id = allow_resp["evidence_id"]
+    pending_id = authorize(client, h, amount=60).json()["evidence_id"]
+
+    r = client.delete("/api/ledger?confirm=yes", headers=ADMIN)
+    assert r.status_code == 200 and r.json()["deleted"] >= 1
+
+    ids = [row["id"] for row in client.get("/api/ledger", headers=ADMIN).json()]
+    assert pending_id in ids      # the open review is kept
+    assert allow_id not in ids    # the finished decision is cleared
+
+    # the open review still works end to end
+    assert client.post(f"/api/reviews/{pending_id}/approve", headers=ADMIN).status_code == 200
+    assert client.post(f"/v1/reviews/{pending_id}/claim", headers=h).status_code == 200
+
+
+# ------------------------------------------------------------ task contracts
+
+def propose(client, headers, prompt, **extra):
+    return client.post("/v1/contracts", headers=headers, json={"prompt": prompt, **extra})
+
+
+def test_contract_requires_agent_key(client):
+    r = client.post("/v1/contracts", json={"prompt": "Buy toner on Amazon under £15"})
+    assert r.status_code == 401
+
+
+def test_clear_request_becomes_a_proposed_contract(client):
+    _, h = make_agent(client)
+    r = propose(client, h, "Buy toner on Amazon under £15")
+    assert r.status_code == 201
+    body = r.json()
+    assert body["status"] == "PROPOSED" and body["merchant"] == "amazon.co.uk"
+    assert body["max_amount"] == 15.0 and body["currency"] == "GBP"
+    assert body["message"].startswith("Spend up to £15.00 at Amazon UK")
+    again = client.get(f"/v1/contracts/{body['contract_id']}", headers=h).json()
+    assert again["status"] == "PROPOSED" and again["max_amount"] == 15.0
+
+
+def test_unclear_request_needs_clarification_and_is_never_guessed(client):
+    _, h = make_agent(client)
+    body = propose(client, h, "Buy toner on Amazon for around £15").json()
+    assert body["status"] == "NEEDS_CLARIFICATION" and body["reason"] == "AMOUNT_APPROXIMATE"
+
+
+def test_contract_over_the_agent_limit_is_rejected(client):
+    _, h = make_agent(client, max_tx=100)
+    body = propose(client, h, "Buy toner on Amazon under £150").json()
+    assert body["status"] == "REJECTED" and body["reason"] == "EXCEEDS_TRANSACTION_LIMIT"
+
+
+def test_contract_for_a_merchant_outside_the_mandate_is_rejected(client):
+    _, h = make_agent(client)
+    body = propose(client, h, "Buy toner on AliExpress under £15").json()
+    assert body["status"] == "REJECTED" and body["reason"] == "MERCHANT_NOT_ALLOWED"
+
+
+def test_frozen_agent_cannot_propose_contracts(client):
+    agent_id, h = make_agent(client)
+    assert client.post(f"/api/agents/{agent_id}/freeze", headers=ADMIN).status_code == 200
+    body = propose(client, h, "Buy toner on Amazon under £15").json()
+    assert body["status"] == "REJECTED" and body["reason"] == "AGENT_FROZEN"
+
+
+def test_agents_cannot_read_each_others_contracts(client):
+    _, h1 = make_agent(client)
+    _, h2 = make_agent(client)
+    cid = propose(client, h1, "Buy toner on Amazon under £15").json()["contract_id"]
+    assert client.get(f"/v1/contracts/{cid}", headers=h2).status_code == 404
+    assert client.get("/v1/contracts/con_doesnotexist", headers=h1).status_code == 404
+
+
+def test_contract_prompt_is_validated(client):
+    _, h = make_agent(client)
+    assert propose(client, h, "").status_code == 422
+    assert propose(client, h, "x" * 1001).status_code == 422
+    assert propose(client, h, "Buy toner on Amazon under £15", ttl_minutes=0).status_code == 422
+
+
+def test_contract_expires_when_read_after_its_deadline(client):
+    from datetime import datetime
+    _, h = make_agent(client)
+    cid = propose(client, h, "Buy toner on Amazon under £15").json()["contract_id"]
+    with main.SessionLocal() as db:
+        db.query(main.Contract).filter(main.Contract.id == cid).update({"expires_at": datetime(2020, 1, 1)})
+        db.commit()
+    assert client.get(f"/v1/contracts/{cid}", headers=h).json()["status"] == "EXPIRED"
+
+
+def test_contract_list_is_admin_only(client):
+    assert client.get("/api/contracts").status_code == 401
+    assert client.get("/api/contracts", headers=ADMIN).status_code == 200

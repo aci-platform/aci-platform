@@ -5,6 +5,7 @@ import uuid
 import time
 import secrets
 import hashlib
+import json
 import logging
 import threading
 from abc import ABC, abstractmethod
@@ -13,14 +14,20 @@ from datetime import datetime, timezone, date, timedelta
 from typing import List, Optional
 
 from fastapi import FastAPI, HTTPException, Header, Depends, Response, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import (
-    create_engine, Column, String, Float, Boolean, JSON, DateTime,
+    create_engine, Column, String, Float, Integer, Boolean, JSON, DateTime,
     inspect, text, update, or_, func,
 )
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
+
+from contracts import (CARD_ISSUED, CONFIRMED, DENIED, EXPIRED, OPEN_STATUSES, PROPOSED,
+                       USED, as_utc, is_expired, new_contract_id, propose_contract)
+from confirm_page import render_confirm_page
+from stripe_auth import STRIPE_API_VERSION, Decision, decide, verify_signature
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("aci")
@@ -168,6 +175,28 @@ class Signup(Base):
     created_at = Column(DateTime, default=utcnow, index=True)
 
 
+class Contract(Base):
+    """A task contract: one merchant, one maximum amount, one purchase, short expiry."""
+    __tablename__ = "contracts"
+    id = Column(String, primary_key=True, index=True)
+    agent_id = Column(String, index=True)
+    prompt_text = Column(String)                    # first 500 characters, for the audit trail
+    prompt_hash = Column(String)
+    merchant = Column(String, nullable=True)
+    merchant_patterns = Column(JSON, nullable=True)  # names card networks show, used later
+    amount_cents = Column(Integer, nullable=True)
+    currency = Column(String, nullable=True)
+    status = Column(String, index=True)
+    reason = Column(String, nullable=True)
+    summary = Column(String, nullable=True)
+    warnings = Column(JSON, nullable=True)
+    issuer_card_id = Column(String, nullable=True)
+    expires_at = Column(DateTime)
+    created_at = Column(DateTime, default=utcnow, index=True)
+    confirmed_at = Column(DateTime, nullable=True)
+    used_at = Column(DateTime, nullable=True)
+
+
 Base.metadata.create_all(bind=engine)
 
 
@@ -276,6 +305,11 @@ class AuthRequest(BaseModel):
     amount: float = Field(ge=0.01, le=1_000_000)
     merchant: str = Field(min_length=1, max_length=100)
     category: str = Field(min_length=1, max_length=100)
+
+
+class ContractRequest(BaseModel):
+    prompt: str = Field(min_length=3, max_length=1000)
+    ttl_minutes: Optional[int] = Field(default=None, ge=1, le=60)
 
 
 class SignupRequest(BaseModel):
@@ -412,7 +446,12 @@ class MockIssuer(Issuer):
 def build_issuer() -> Issuer:
     if ISSUER_NAME == "mock":
         return MockIssuer()
-    raise RuntimeError(f"Unsupported ISSUER '{ISSUER_NAME}'. Only 'mock' is implemented.")
+    if ISSUER_NAME == "stripe":
+        # Imported lazily so the mock setup does not need the stripe package.
+        # A bad or missing config stops the app at startup instead of silently using the mock.
+        from stripe_issuer import StripeIssuer
+        return StripeIssuer.from_env(os.environ)
+    raise RuntimeError(f"Unsupported ISSUER '{ISSUER_NAME}'. Use 'mock' or 'stripe'.")
 
 
 issuer = build_issuer()
@@ -637,12 +676,25 @@ def get_ledger(db: Session = Depends(get_db)):
         query = query.filter(Ledger.created_at >= cutoff)
     return query.order_by(Ledger.created_at.desc()).limit(10).all()
 
-@app.delete("/api/ledger")
-def clear_ledger(db: Session = Depends(get_db), admin: str = Depends(require_admin)):
-    """Deletes all ledger entries. Requires admin token."""
-    db.query(Ledger).delete()
+@app.delete("/api/ledger", dependencies=[Depends(require_admin)])
+def clear_ledger(confirm: str = "", db: Session = Depends(get_db)):
+    """Permanently deletes ledger history. Admin only, and needs ?confirm=yes.
+
+    Reviews that are still open (PENDING or APPROVED but not yet claimed) are kept,
+    so an approval in progress is never lost. This also resets the activity counts
+    in /api/usage, and it cannot be undone.
+    """
+    if confirm != "yes":
+        raise HTTPException(status_code=400, detail="Add ?confirm=yes to confirm deleting history")
+    keep_open_review = or_(
+        Ledger.decision != "REVIEW",
+        Ledger.review_status.is_(None),
+        Ledger.review_status.notin_(["PENDING", "APPROVED"]),
+    )
+    deleted = db.query(Ledger).filter(keep_open_review).delete(synchronize_session=False)
     db.commit()
-    return {"status": "success", "message": "Ledger cleared"}
+    logger.warning("Ledger cleared by admin: %d rows deleted", deleted)
+    return {"status": "success", "deleted": deleted}
 
 
 
@@ -893,6 +945,282 @@ def claim_review(decision_id: str, response: Response,
         "evidence_id": decision_id,
         "payment_credentials": credentials,
     }
+
+
+# ---------------------------------------------------------------------------
+# Task contracts (day 1: propose and read. Confirm, card issue and network
+# enforcement come next.)
+# ---------------------------------------------------------------------------
+def _iso(dt: Optional[datetime]) -> Optional[str]:
+    if dt is None:
+        return None
+    return dt.isoformat() if dt.tzinfo else dt.isoformat() + "Z"
+
+
+def contract_public(row: Contract) -> dict:
+    return {
+        "contract_id": row.id,
+        "status": row.status,
+        "reason": row.reason,
+        "message": row.summary,
+        "merchant": row.merchant,
+        "max_amount": row.amount_cents / 100 if row.amount_cents is not None else None,
+        "currency": row.currency,
+        "expires_at": _iso(row.expires_at),
+        "warnings": row.warnings or [],
+    }
+
+
+def expire_if_due(db: Session, row: Contract) -> None:
+    """Lazy expiry: an open contract past its deadline becomes EXPIRED when it is read."""
+    if row.status in OPEN_STATUSES and row.expires_at is not None and is_expired(row.expires_at):
+        db.execute(
+            update(Contract)
+            .where(Contract.id == row.id, Contract.status.in_(list(OPEN_STATUSES)))
+            .values(status=EXPIRED)
+        )
+        db.commit()
+        db.refresh(row)
+
+
+@app.post("/v1/contracts", status_code=201)
+def create_contract(
+    body: ContractRequest,
+    response: Response,
+    agent: Agent = Depends(get_agent),
+    db: Session = Depends(get_db),
+):
+    """Turn a task request into a proposed contract. Always answers 201 with a status:
+    PROPOSED (waiting for the user to confirm), NEEDS_CLARIFICATION, or REJECTED."""
+    response.headers["Cache-Control"] = "no-store"
+    remaining = max(0.0, (agent.monthly_limit or 0.0) - (agent.spend_this_month or 0.0))
+    proposal = propose_contract(
+        body.prompt,
+        allowed_merchants=agent.allowed_merchants or [],
+        max_transaction=agent.max_transaction or 0.0,
+        remaining_budget=remaining,
+        is_frozen=bool(agent.is_frozen),
+        ttl_minutes=body.ttl_minutes,
+    )
+    row = Contract(
+        id=new_contract_id(),
+        agent_id=agent.id,
+        prompt_text=body.prompt[:500],
+        prompt_hash=hashlib.sha256(body.prompt.encode()).hexdigest(),
+        merchant=proposal.merchant,
+        merchant_patterns=proposal.network_names,
+        amount_cents=proposal.amount_cents,
+        currency=proposal.currency,
+        status=proposal.status,
+        reason=proposal.reason,
+        summary=proposal.message,
+        warnings=proposal.warnings,
+        expires_at=proposal.expires_at,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return contract_public(row)
+
+
+@app.get("/v1/contracts/{contract_id}")
+def get_contract(
+    contract_id: str,
+    response: Response,
+    agent: Agent = Depends(get_agent),
+    db: Session = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    row = db.query(Contract).filter(Contract.id == contract_id, Contract.agent_id == agent.id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Contract not found")
+    expire_if_due(db, row)
+    return contract_public(row)
+
+
+@app.get("/api/contracts", dependencies=[Depends(require_admin)])
+def list_contracts(db: Session = Depends(get_db)):
+    rows = db.query(Contract).order_by(Contract.created_at.desc()).limit(20).all()
+    for row in rows:
+        expire_if_due(db, row)
+    return [dict(contract_public(r), agent_id=r.agent_id, created_at=_iso(r.created_at)) for r in rows]
+
+
+CONFIRM_PAGE_HEADERS = {
+    "Cache-Control": "no-store",
+    # Inline script is needed by the page; frame-ancestors stops anyone framing the
+    # Approve button on another site (clickjacking).
+    "Content-Security-Policy": ("default-src 'none'; style-src 'unsafe-inline'; "
+                                "script-src 'unsafe-inline'; connect-src 'self'; "
+                                "frame-ancestors 'none'"),
+    "X-Frame-Options": "DENY",
+}
+
+
+def _page_state(status: str) -> str:
+    if status == PROPOSED:
+        return "open"
+    if status == EXPIRED:
+        return "expired"
+    if status in (CONFIRMED, CARD_ISSUED, USED):
+        return "approved"
+    return "rejected"
+
+
+@app.get("/v1/contracts/{contract_id}/confirm", response_class=HTMLResponse)
+def contract_confirm_page(contract_id: str, db: Session = Depends(get_db)):
+    row = db.query(Contract).filter(Contract.id == contract_id).first()
+    if not row or row.amount_cents is None or row.expires_at is None:
+        raise HTTPException(status_code=404, detail="Contract not found")
+    expire_if_due(db, row)
+    html = render_confirm_page(
+        {
+            "id": row.id,
+            "merchant_display": row.merchant or "unknown merchant",
+            "amount_cents": row.amount_cents,
+            "currency": row.currency or "GBP",
+            "expires_at": as_utc(row.expires_at),
+            "prompt": row.prompt_text or "",
+        },
+        _page_state(row.status),
+    )
+    return HTMLResponse(html, headers=CONFIRM_PAGE_HEADERS)
+
+
+def _move_proposed(db: Session, contract_id: str, new_status: str, **extra) -> Contract:
+    """Atomically move PROPOSED -> new_status. Admin only (see the routes below)."""
+    row = db.query(Contract).filter(Contract.id == contract_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Contract not found")
+    expire_if_due(db, row)
+    res = db.execute(
+        update(Contract)
+        .where(Contract.id == contract_id, Contract.status == PROPOSED)
+        .values(status=new_status, **extra)
+    )
+    db.commit()
+    db.refresh(row)
+    if res.rowcount != 1:
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": "NOT_AWAITING_APPROVAL", "status": row.status},
+        )
+    return row
+
+
+@app.post("/v1/contracts/{contract_id}/approve", dependencies=[Depends(require_admin)])
+def approve_contract(contract_id: str, response: Response, db: Session = Depends(get_db)):
+    """The human confirms. No card yet: the agent claims it next, so the card number
+    is only ever handed to the agent, once, and never stored."""
+    response.headers["Cache-Control"] = "no-store"
+    row = _move_proposed(db, contract_id, CONFIRMED, confirmed_at=utcnow())
+    logger.info("Contract %s approved", row.id)
+    return contract_public(row)
+
+
+@app.post("/v1/contracts/{contract_id}/reject", dependencies=[Depends(require_admin)])
+def reject_contract(contract_id: str, response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    row = _move_proposed(db, contract_id, DENIED)
+    logger.info("Contract %s denied", row.id)
+    return contract_public(row)
+
+
+@app.post("/v1/contracts/{contract_id}/claim")
+def claim_contract(
+    contract_id: str,
+    response: Response,
+    agent: Agent = Depends(get_agent),
+    db: Session = Depends(get_db),
+):
+    """The agent collects the single-use card for a CONFIRMED contract (once only)."""
+    response.headers["Cache-Control"] = "no-store"
+    row = db.query(Contract).filter(Contract.id == contract_id, Contract.agent_id == agent.id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Contract not found")
+    expire_if_due(db, row)
+    if row.status != CONFIRMED:
+        raise HTTPException(status_code=409, detail={"reason": "NOT_CONFIRMED", "status": row.status})
+    cid, cents, currency, merchant = row.id, row.amount_cents, row.currency, row.merchant
+
+    res = db.execute(
+        update(Contract).where(Contract.id == cid, Contract.status == CONFIRMED).values(status=CARD_ISSUED)
+    )
+    if res.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Already claimed")
+
+    if not reserve_budget(db, agent.id, cents / 100):
+        db.rollback()  # contract goes back to CONFIRMED
+        raise HTTPException(
+            status_code=409,
+            detail={"decision": "DECLINE", "reason": "EXCEEDS_MONTHLY_BUDGET_OR_FROZEN"},
+        )
+    try:
+        credentials = issuer.create_single_use_card(
+            amount_cents=cents, currency=currency, merchant=merchant
+        )
+    except Exception as exc:
+        db.rollback()
+        logger.error("Card issuance failed for contract %s: %s", cid, exc)
+        raise HTTPException(status_code=500, detail={"decision": "ERROR", "reason": "ISSUER_ERROR"})
+
+    card_id = credentials.pop("id")
+    db.execute(update(Contract).where(Contract.id == cid).values(issuer_card_id=card_id))
+    db.commit()
+    return {"contract_id": cid, "status": CARD_ISSUED, "payment_credentials": credentials}
+
+
+@app.post("/v1/webhooks/stripe-auth")
+async def stripe_auth_webhook(request: Request, db: Session = Depends(get_db)):
+    """Stripe real-time authorization. Fails closed: any problem means decline."""
+    body = await request.body()
+    if not verify_signature(body, request.headers.get("stripe-signature"),
+                            os.environ.get("STRIPE_WEBHOOK_SECRET")):
+        raise HTTPException(status_code=400, detail="Bad signature")
+    try:
+        event = json.loads(body)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Bad JSON")
+    if event.get("type") != "issuing_authorization.request":
+        return {"received": True}
+
+    d = Decision(False, "ERROR")
+    cid = None
+    try:
+        auth = event["data"]["object"]
+        row = db.query(Contract).filter(Contract.issuer_card_id == auth["card"]["id"]).first()
+        if row:
+            cid = row.id
+            d = decide(
+                auth,
+                {
+                    "status": row.status,
+                    "merchant_names": row.merchant_patterns or [],
+                    "amount_cents": row.amount_cents,
+                    "currency": row.currency,
+                    "expires_at": as_utc(row.expires_at) if row.expires_at else None,
+                    "used": row.used_at is not None,
+                },
+            )
+        else:
+            d = Decision(False, "NO_CONTRACT")
+        if d.approved:
+            # Atomic single-use gate: only one authorization can flip CARD_ISSUED -> USED.
+            res = db.execute(
+                update(Contract)
+                .where(Contract.id == cid, Contract.status == CARD_ISSUED, Contract.used_at.is_(None))
+                .values(status=USED, used_at=utcnow())
+            )
+            db.commit()
+            if res.rowcount != 1:
+                d = Decision(False, "CONTRACT_ALREADY_USED")
+    except Exception:
+        db.rollback()
+        logger.exception("stripe-auth failed; declining")
+        d = Decision(False, "ERROR")
+    logger.info("stripe-auth contract=%s approved=%s reason=%s", cid, d.approved, d.reason)
+    return JSONResponse({"approved": d.approved}, headers={"Stripe-Version": STRIPE_API_VERSION})
 
 
 app.mount("/", StaticFiles(directory="static", html=True), name="static")
