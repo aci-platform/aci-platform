@@ -225,6 +225,10 @@ class Contract(Base):
     created_at = Column(DateTime, default=utcnow, index=True)
     confirmed_at = Column(DateTime, nullable=True)
     used_at = Column(DateTime, nullable=True)
+    decided_by = Column(String, nullable=True)       # self-declared name or email of the approver
+    decided_at = Column(DateTime, nullable=True)
+    decision_method = Column(String, nullable=True)  # admin_token | signed_link | policy
+    decision_note = Column(String, nullable=True)
 
 
 Base.metadata.create_all(bind=engine)
@@ -236,6 +240,12 @@ def ensure_schema():
     dt = "TIMESTAMP" if engine.dialect.name == "postgresql" else "DATETIME"
     wanted = {
         "agents": {"period": "VARCHAR", "deleted_at": dt},
+        "contracts": {
+            "decided_by": "VARCHAR",
+            "decided_at": dt,
+            "decision_method": "VARCHAR",
+            "decision_note": "VARCHAR",
+        },
         "ledger": {
             "issuer_card_id": "VARCHAR",
             "review_status": "VARCHAR",
@@ -337,6 +347,16 @@ class AuthRequest(BaseModel):
     category: str = Field(min_length=1, max_length=100)
 
 
+class DecisionBody(BaseModel):
+    approver: Optional[str] = Field(default=None, max_length=200)
+
+
+def clean_approver(body: Optional["DecisionBody"]) -> str:
+    """Self-declared name or email, stripped of control characters and capped in length."""
+    name = re.sub(r"[\x00-\x1f\x7f]", "", (body.approver if body else "") or "").strip()[:120]
+    return name or "unnamed"
+
+
 class ContractRequest(BaseModel):
     prompt: str = Field(min_length=3, max_length=1000)
     ttl_minutes: Optional[int] = Field(default=None, ge=1, le=60)
@@ -378,12 +398,13 @@ def require_approver(contract_id: str, request: Request,
                      x_approval_token: str = Header(None)):
     """Approve/reject routes accept EITHER a valid signed link for this contract OR the admin token."""
     if x_approval_token and verify_token(x_approval_token, contract_id, APPROVAL_SECRET, time.time()):
-        return
+        return "signed_link"
     if x_approval_token and not x_admin_token:
         enforce_rate_limit(f"adminfail:{client_ip(request)}", ADMIN_FAILS_PER_MINUTE, 60,
                            "Too many failed attempts")
         raise HTTPException(status_code=401, detail="Approval link invalid or expired")
     require_admin(request, x_admin_token)
+    return "admin_token"
 
 
 def agent_public(a: Agent) -> dict:
@@ -1074,6 +1095,11 @@ def create_contract(
         row.status = CONFIRMED
         row.confirmed_at = utcnow()
         row.reason = "AUTO_APPROVED_BY_POLICY"
+        row.decided_by = "policy"
+        row.decided_at = row.confirmed_at
+        row.decision_method = "policy"
+        row.decision_note = (f"Auto-approved: £{proposal.amount_cents / 100:.2f} is at or under this "
+                             f"agent's approval threshold of £{agent.require_approval_over or 0.0:.2f}")
         logger.info("Contract %s auto-approved by policy (threshold %.2f)",
                     row.id, agent.require_approval_over or 0.0)
     db.add(row)
@@ -1114,7 +1140,43 @@ def list_contracts(db: Session = Depends(get_db)):
     rows = db.query(Contract).order_by(Contract.created_at.desc()).limit(20).all()
     for row in rows:
         expire_if_due(db, row)
-    return [dict(contract_public(r), agent_id=r.agent_id, created_at=_iso(r.created_at)) for r in rows]
+    return [dict(contract_public(r), agent_id=r.agent_id, created_at=_iso(r.created_at),
+                 decided_by=r.decided_by, decision_method=r.decision_method) for r in rows]
+
+
+@app.get("/api/contracts/{contract_id}/receipt", dependencies=[Depends(require_admin)])
+def contract_receipt(contract_id: str, response: Response, db: Session = Depends(get_db)):
+    """One record per contract for finance and audit: the task, who decided, under which
+    policy, and when. The approver name is self-declared, not a verified identity."""
+    response.headers["Cache-Control"] = "no-store"
+    row = db.query(Contract).filter(Contract.id == contract_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Contract not found")
+    expire_if_due(db, row)
+    return {
+        "contract_id": row.id,
+        "agent_id": row.agent_id,
+        "request": row.prompt_text,
+        "request_sha256": row.prompt_hash,
+        "merchant": row.merchant,
+        "max_amount": row.amount_cents / 100 if row.amount_cents is not None else None,
+        "currency": row.currency,
+        "status": row.status,
+        "decision": {
+            "by": row.decided_by,
+            "method": row.decision_method,
+            "note": row.decision_note,
+            "at": _iso(row.decided_at),
+            "approver_identity": "self-declared" if row.decision_method != "policy" else "policy",
+        },
+        "card_id": row.issuer_card_id,
+        "timeline": {
+            "created_at": _iso(row.created_at),
+            "expires_at": _iso(row.expires_at),
+            "decided_at": _iso(row.decided_at),
+            "used_at": _iso(row.used_at),
+        },
+    }
 
 
 CONFIRM_PAGE_HEADERS = {
@@ -1182,21 +1244,36 @@ def _move_proposed(db: Session, contract_id: str, new_status: str, **extra) -> C
     return row
 
 
-@app.post("/v1/contracts/{contract_id}/approve", dependencies=[Depends(require_approver)])
-def approve_contract(contract_id: str, response: Response, db: Session = Depends(get_db)):
+@app.post("/v1/contracts/{contract_id}/approve")
+def approve_contract(
+    contract_id: str,
+    response: Response,
+    body: Optional[DecisionBody] = None,
+    method: str = Depends(require_approver),
+    db: Session = Depends(get_db),
+):
     """The human confirms. No card yet: the agent claims it next, so the card number
     is only ever handed to the agent, once, and never stored."""
     response.headers["Cache-Control"] = "no-store"
-    row = _move_proposed(db, contract_id, CONFIRMED, confirmed_at=utcnow())
-    logger.info("Contract %s approved", row.id)
+    now = utcnow()
+    row = _move_proposed(db, contract_id, CONFIRMED, confirmed_at=now, decided_at=now,
+                         decided_by=clean_approver(body), decision_method=method)
+    logger.info("Contract %s approved by %s via %s", row.id, row.decided_by, method)
     return contract_public(row)
 
 
-@app.post("/v1/contracts/{contract_id}/reject", dependencies=[Depends(require_approver)])
-def reject_contract(contract_id: str, response: Response, db: Session = Depends(get_db)):
+@app.post("/v1/contracts/{contract_id}/reject")
+def reject_contract(
+    contract_id: str,
+    response: Response,
+    body: Optional[DecisionBody] = None,
+    method: str = Depends(require_approver),
+    db: Session = Depends(get_db),
+):
     response.headers["Cache-Control"] = "no-store"
-    row = _move_proposed(db, contract_id, DENIED)
-    logger.info("Contract %s denied", row.id)
+    row = _move_proposed(db, contract_id, DENIED, decided_at=utcnow(),
+                         decided_by=clean_approver(body), decision_method=method)
+    logger.info("Contract %s denied by %s via %s", row.id, row.decided_by, method)
     return contract_public(row)
 
 

@@ -34,6 +34,8 @@ def render_confirm_page(contract: dict, state: str = "open", approval_token: str
 <label>Admin token
   <input id="tok" type="password" autocomplete="off"></label>"""
         controls = f"""{token_box}
+<label>Your name or email (recorded with your decision)
+  <input id="who" type="text" maxlength="120" autocomplete="name"></label>
 <button id="yes">Approve</button> <button id="no" class="alt">Reject</button>"""
     status_line = f'<p id="msg">{escape(notes.get(state, ""))}</p>'
     return f"""<!doctype html>
@@ -66,8 +68,12 @@ function authHeaders() {{
 }}
 async function send(action) {{
   const msg = document.getElementById("msg");
+  const who = document.getElementById("who").value.trim();
+  if (!who) {{ msg.textContent = "Please enter your name or email first."; return; }}
   const res = await fetch("/v1/contracts/" + encodeURIComponent(cid) + "/" + action, {{
-    method: "POST", headers: authHeaders()
+    method: "POST",
+    headers: Object.assign({{"Content-Type": "application/json"}}, authHeaders()),
+    body: JSON.stringify({{approver: who}})
   }});
   msg.textContent = res.ok ? (action === "approve" ? "Approved." : "Rejected.")
                            : "Failed (" + res.status + ").";
