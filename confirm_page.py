@@ -12,8 +12,11 @@ def _money(cents: int, currency: str) -> str:
     return f"{SYMBOLS.get(currency.upper(), currency.upper() + ' ')}{cents / 100:,.2f}"
 
 
-def render_confirm_page(contract: dict, state: str = "open") -> str:
-    """state: 'open' (can approve), 'approved', 'rejected', 'expired'."""
+def render_confirm_page(contract: dict, state: str = "open", approval_token: str = "") -> str:
+    """state: 'open' (can approve), 'approved', 'rejected', 'expired'.
+
+    approval_token: a token the server has ALREADY verified. When given, the page
+    authenticates with it and no admin token box is shown."""
     cid = escape(contract["id"], quote=True)
     amount = escape(_money(contract["amount_cents"], contract["currency"]))
     merchant = escape(contract["merchant_display"])
@@ -25,10 +28,12 @@ def render_confirm_page(contract: dict, state: str = "open") -> str:
         "expired": "This contract has expired and can no longer be approved.",
     }
     controls = ""
+    link_token = escape(approval_token, quote=True)
     if state == "open":
-        controls = f"""
+        token_box = "" if approval_token else """
 <label>Admin token
-  <input id="tok" type="password" autocomplete="off"></label>
+  <input id="tok" type="password" autocomplete="off"></label>"""
+        controls = f"""{token_box}
 <button id="yes">Approve</button> <button id="no" class="alt">Reject</button>"""
     status_line = f'<p id="msg">{escape(notes.get(state, ""))}</p>'
     return f"""<!doctype html>
@@ -54,11 +59,15 @@ button.alt{{background:#eee;color:#111}}
 </div>
 <script>
 const cid = "{cid}";
+const linkToken = "{link_token}";
+function authHeaders() {{
+  if (linkToken) return {{"X-Approval-Token": linkToken}};
+  return {{"X-Admin-Token": document.getElementById("tok").value}};
+}}
 async function send(action) {{
-  const tok = document.getElementById("tok").value;
   const msg = document.getElementById("msg");
   const res = await fetch("/v1/contracts/" + encodeURIComponent(cid) + "/" + action, {{
-    method: "POST", headers: {{"X-Admin-Token": tok}}
+    method: "POST", headers: authHeaders()
   }});
   msg.textContent = res.ok ? (action === "approve" ? "Approved." : "Rejected.")
                            : "Failed (" + res.status + ").";

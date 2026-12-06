@@ -13,7 +13,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timezone, date, timedelta
 from typing import List, Optional
 
-from fastapi import FastAPI, HTTPException, Header, Depends, Response, Request
+from fastapi import FastAPI, HTTPException, Header, Depends, Query, Response, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -26,6 +26,7 @@ from sqlalchemy.orm import declarative_base, sessionmaker, Session
 
 from contracts import (CARD_ISSUED, CONFIRMED, DENIED, EXPIRED, OPEN_STATUSES, PROPOSED,
                        USED, as_utc, is_expired, new_contract_id, propose_contract)
+from approval_links import derive_secret, make_token, verify_token
 from confirm_page import render_confirm_page
 from stripe_auth import STRIPE_API_VERSION, Decision, decide, verify_signature
 
@@ -38,6 +39,10 @@ logger = logging.getLogger("aci")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN")
 if not ADMIN_TOKEN:
     raise RuntimeError("ADMIN_TOKEN must be set. Refusing to start with open admin routes.")
+
+# Approval links: signed, expiring links sent to the human (Slack), never to the agent.
+APPROVAL_SECRET = os.getenv("APPROVAL_SECRET") or derive_secret(ADMIN_TOKEN)
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://aci-platform-9c2b.onrender.com").rstrip("/")
 
 ISSUER_NAME = os.getenv("ISSUER", "mock")
 CARD_CURRENCY = "GBP"
@@ -110,6 +115,31 @@ def send_slack_alert(agent_name: str, amount: float, merchant: str, category: st
         threading.Thread(target=httpx.post, args=(slack_url,), kwargs={"json": {"text": text}}).start()
     except Exception as e:
         logger.error(f"Slack alert failed: {e}")
+
+
+def _slack_escape(text: str) -> str:
+    return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def send_slack_contract_alert(agent_name: str, summary: dict, status: str, link: Optional[str]):
+    """Tell the human about a contract. The link carries approval power, so it is only ever
+    sent here (the human's Slack channel), never returned to the agent."""
+    slack_url = os.getenv("SLACK_WEBHOOK_URL")
+    if not slack_url:
+        return
+    if status == "PROPOSED":
+        text = (f"🔔 *Approval needed*\n*Agent:* {_slack_escape(agent_name)}\n"
+                f"*Spend up to:* £{summary['amount']:.2f} at {_slack_escape(summary['merchant'])}\n"
+                f"*Request:* {_slack_escape(summary['prompt'][:200])}\n"
+                f"*Expires:* {summary['expires']}\n<{link}|Review and approve or reject>")
+    else:
+        text = (f"✅ *Contract auto-approved by policy*\n*Agent:* {_slack_escape(agent_name)}\n"
+                f"*Spend up to:* £{summary['amount']:.2f} at {_slack_escape(summary['merchant'])}")
+    try:
+        threading.Thread(target=httpx.post, args=(slack_url,), kwargs={"json": {"text": text}},
+                         daemon=True).start()
+    except Exception as e:
+        logger.error(f"Slack contract alert failed: {e}")
 
 
 def parse_view_since(value: Optional[str]) -> Optional[datetime]:
@@ -341,6 +371,19 @@ def require_admin(request: Request, x_admin_token: str = Header(None)):
         enforce_rate_limit(f"adminfail:{client_ip(request)}", ADMIN_FAILS_PER_MINUTE, 60,
                            "Too many failed attempts")
         raise HTTPException(status_code=401, detail="Admin token required")
+
+
+def require_approver(contract_id: str, request: Request,
+                     x_admin_token: str = Header(None),
+                     x_approval_token: str = Header(None)):
+    """Approve/reject routes accept EITHER a valid signed link for this contract OR the admin token."""
+    if x_approval_token and verify_token(x_approval_token, contract_id, APPROVAL_SECRET, time.time()):
+        return
+    if x_approval_token and not x_admin_token:
+        enforce_rate_limit(f"adminfail:{client_ip(request)}", ADMIN_FAILS_PER_MINUTE, 60,
+                           "Too many failed attempts")
+        raise HTTPException(status_code=401, detail="Approval link invalid or expired")
+    require_admin(request, x_admin_token)
 
 
 def agent_public(a: Agent) -> dict:
@@ -986,6 +1029,7 @@ def expire_if_due(db: Session, row: Contract) -> None:
 @app.post("/v1/contracts", status_code=201)
 def create_contract(
     body: ContractRequest,
+    request: Request,
     response: Response,
     agent: Agent = Depends(get_agent),
     db: Session = Depends(get_db),
@@ -1035,6 +1079,18 @@ def create_contract(
     db.add(row)
     db.commit()
     db.refresh(row)
+    if row.status in (PROPOSED, CONFIRMED) and row.amount_cents and row.expires_at:
+        link = None
+        if row.status == PROPOSED:
+            expires_ts = int(as_utc(row.expires_at).timestamp())
+            link = (f"{PUBLIC_BASE_URL}/v1/contracts/{row.id}/confirm"
+                    f"?t={make_token(row.id, expires_ts, APPROVAL_SECRET)}")
+        send_slack_contract_alert(
+            agent.name,
+            {"amount": row.amount_cents / 100, "merchant": row.merchant or "unknown",
+             "prompt": row.prompt_text or "",
+             "expires": as_utc(row.expires_at).strftime("%H:%M UTC")},
+            row.status, link)
     return contract_public(row)
 
 
@@ -1069,6 +1125,7 @@ CONFIRM_PAGE_HEADERS = {
                                 "script-src 'unsafe-inline'; connect-src 'self'; "
                                 "frame-ancestors 'none'"),
     "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",  # the URL may carry an approval token
 }
 
 
@@ -1083,7 +1140,8 @@ def _page_state(status: str) -> str:
 
 
 @app.get("/v1/contracts/{contract_id}/confirm", response_class=HTMLResponse)
-def contract_confirm_page(contract_id: str, db: Session = Depends(get_db)):
+def contract_confirm_page(contract_id: str, t: Optional[str] = Query(None),
+                          db: Session = Depends(get_db)):
     row = db.query(Contract).filter(Contract.id == contract_id).first()
     if not row or row.amount_cents is None or row.expires_at is None:
         raise HTTPException(status_code=404, detail="Contract not found")
@@ -1098,6 +1156,7 @@ def contract_confirm_page(contract_id: str, db: Session = Depends(get_db)):
             "prompt": row.prompt_text or "",
         },
         _page_state(row.status),
+        approval_token=t if verify_token(t, row.id, APPROVAL_SECRET, time.time()) else "",
     )
     return HTMLResponse(html, headers=CONFIRM_PAGE_HEADERS)
 
@@ -1123,7 +1182,7 @@ def _move_proposed(db: Session, contract_id: str, new_status: str, **extra) -> C
     return row
 
 
-@app.post("/v1/contracts/{contract_id}/approve", dependencies=[Depends(require_admin)])
+@app.post("/v1/contracts/{contract_id}/approve", dependencies=[Depends(require_approver)])
 def approve_contract(contract_id: str, response: Response, db: Session = Depends(get_db)):
     """The human confirms. No card yet: the agent claims it next, so the card number
     is only ever handed to the agent, once, and never stored."""
@@ -1133,7 +1192,7 @@ def approve_contract(contract_id: str, response: Response, db: Session = Depends
     return contract_public(row)
 
 
-@app.post("/v1/contracts/{contract_id}/reject", dependencies=[Depends(require_admin)])
+@app.post("/v1/contracts/{contract_id}/reject", dependencies=[Depends(require_approver)])
 def reject_contract(contract_id: str, response: Response, db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     row = _move_proposed(db, contract_id, DENIED)
