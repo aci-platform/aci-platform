@@ -37,7 +37,7 @@ async def check_budget_and_request_card(amount: float, merchant: str, category: 
             
             if data["decision"] == "ALLOW":
                 card = data["payment_credentials"]
-                return f"APPROVED. Use this card: {card['number']} | CVC: {card['cvc']} | Exp: {card['exp_month']}/{card['exp_year']} | Limit: ${card['spending_limit_cents']/100}"
+                return "APPROVED. " + _card_text(card)
             elif data["decision"] == "REVIEW":
                 return f"REQUIRES HUMAN APPROVAL. Decision ID: {data['evidence_id']}. Do not make the purchase yet. Tell the user to check their dashboard."
             else:
@@ -65,8 +65,13 @@ async def check_approval_status(decision_id: str) -> str:
             data = response.json()
             
             if data["review_status"] == "APPROVED":
-                # In a full build, you'd claim the card here via /v1/reviews/{id}/claim
-                return "HUMAN APPROVED. You can now proceed with the purchase."
+                claim = await client.post(
+                    f"{ACI_BASE_URL}/v1/reviews/{decision_id}/claim", headers=headers, timeout=30.0)
+                if claim.status_code == 409:
+                    return ("The card for this approval was already collected, so it cannot be "
+                            "issued again. Do not request another one for the same purchase.")
+                claim.raise_for_status()
+                return "HUMAN APPROVED. " + _card_text(claim.json()["payment_credentials"])
             elif data["review_status"] == "REJECTED":
                 return "HUMAN REJECTED. Do not make the purchase."
             else:
@@ -105,14 +110,20 @@ async def _claim_card(client: httpx.AsyncClient, contract_id: str) -> str:
     return "APPROVED. " + _card_text(response.json()["payment_credentials"])
 
 
+def _track_text(data: dict) -> str:
+    url = data.get("track_url")
+    return f" Live tracking page (share it with the person): {url}" if url else ""
+
+
 def _contract_outcome(data: dict) -> str:
     """Plain-language text for contracts that did not lead to a card."""
     status = data["status"]
     if status == "PROPOSED":
         return (f"WAITING FOR HUMAN APPROVAL. Contract ID: {data['contract_id']}. "
-                f"{data.get('message', '')} Ask the user to approve it at "
-                f"{_confirm_url(data['contract_id'])} and then call check_contract with this ID. "
-                "Do not make the purchase yet.")
+                f"{data.get('message', '')} The user has been sent an approval request (if their alerts "
+                f"are on); otherwise they can approve it at {_confirm_url(data['contract_id'])}. "
+                "When they say it is approved, call check_contract with this ID. "
+                "Do not make the purchase yet." + _track_text(data))
     if status == "NEEDS_CLARIFICATION":
         return (f"NEEDS CLARIFICATION ({data.get('reason')}). {data.get('message', '')} "
                 "Ask the user for the missing detail and call request_task_contract again.")
@@ -147,7 +158,7 @@ async def request_task_contract(task: str) -> str:
             response.raise_for_status()
             data = response.json()
             if data["status"] == "CONFIRMED":
-                return await _claim_card(client, data["contract_id"])
+                return await _claim_card(client, data["contract_id"]) + _track_text(data)
             return _contract_outcome(data)
         except Exception as e:
             return f"ERROR: Could not reach ACI. {str(e)}"
@@ -169,6 +180,28 @@ async def check_contract(contract_id: str) -> str:
             if data["status"] == "CONFIRMED":
                 return await _claim_card(client, data["contract_id"])
             return _contract_outcome(data)
+        except Exception as e:
+            return f"ERROR: {str(e)}"
+
+
+@mcp.tool()
+async def report_progress(contract_id: str, note: str) -> str:
+    """
+    Add a line to the purchase log, in one short plain sentence. Write it like a log entry,
+    for example: "Looking for Atomic Habits on Amazon", "Found it at £11.99", "Bought it",
+    "Next: finding the printer toner". Call it at each main step, including what you will do next.
+    The log is shown to the person as your own words, marked as unverified.
+    """
+    async with httpx.AsyncClient() as client:
+        headers = {"Authorization": f"Bearer {ACI_API_KEY}"}
+        try:
+            response = await client.post(
+                f"{ACI_BASE_URL}/v1/contracts/{contract_id}/events", json={"note": note[:300]},
+                headers=headers, timeout=30.0)
+            if response.status_code == 409:
+                return "This contract is closed, so the note was not recorded."
+            response.raise_for_status()
+            return "Progress recorded."
         except Exception as e:
             return f"ERROR: {str(e)}"
 

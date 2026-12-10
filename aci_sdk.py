@@ -70,6 +70,7 @@ class Contract:
     expires_at: Optional[str] = None
     warnings: List[str] = field(default_factory=list)
     confirm_url: Optional[str] = None  # where a human approves it
+    track_url: Optional[str] = None    # read-only live tracking page you can share
 
     @property
     def needs_human(self) -> bool:
@@ -156,6 +157,7 @@ class ACI:
             max_amount=data.get("max_amount"), currency=data.get("currency"),
             expires_at=data.get("expires_at"), warnings=data.get("warnings") or [],
             confirm_url=f"{self.base_url}/v1/contracts/{cid}/confirm",
+            track_url=data.get("track_url"),
         )
 
     def propose_contract(self, task: str, ttl_minutes: Optional[int] = None) -> Contract:
@@ -172,6 +174,11 @@ class ACI:
 
     def get_contract(self, contract_id: str) -> Contract:
         return self._contract(self._request("GET", f"/v1/contracts/{contract_id}"))
+
+    def report(self, contract_id: str, note: str) -> None:
+        """Tell the tracking page what the agent is doing, e.g. "Searching Amazon for the book".
+        Shown to viewers as the agent's own words, clearly marked as unverified."""
+        self._request("POST", f"/v1/contracts/{contract_id}/events", json={"note": note})
 
     def wait_for_confirmation(self, contract_id: str, timeout: float = 300.0,
                               poll_interval: float = 3.0) -> Contract:

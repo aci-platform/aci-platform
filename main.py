@@ -26,8 +26,9 @@ from sqlalchemy.orm import declarative_base, sessionmaker, Session
 
 from contracts import (CARD_ISSUED, CONFIRMED, DENIED, EXPIRED, OPEN_STATUSES, PROPOSED,
                        USED, as_utc, is_expired, new_contract_id, propose_contract)
-from approval_links import derive_secret, make_token, verify_token
+from approval_links import derive_secret, make_token, make_track_key, verify_token, verify_track_key
 from confirm_page import render_confirm_page
+from track_page import render_track_page
 from stripe_auth import STRIPE_API_VERSION, Decision, decide, verify_signature
 
 logging.basicConfig(level=logging.INFO)
@@ -229,6 +230,19 @@ class Contract(Base):
     decided_at = Column(DateTime, nullable=True)
     decision_method = Column(String, nullable=True)  # admin_token | signed_link | policy
     decision_note = Column(String, nullable=True)
+
+
+class ContractEvent(Base):
+    """One line on a contract's tracking timeline.
+    kind 'scan' = recorded by ACI itself; kind 'note' = the agent's own, unverified words."""
+    __tablename__ = "contract_events"
+    id = Column(String, primary_key=True)
+    contract_id = Column(String, index=True)
+    at = Column(DateTime, default=utcnow, index=True)
+    kind = Column(String)    # scan | note
+    actor = Column(String)   # aci | person | stripe | agent
+    event = Column(String)   # machine-readable code
+    text = Column(String)
 
 
 Base.metadata.create_all(bind=engine)
@@ -1021,6 +1035,21 @@ def _iso(dt: Optional[datetime]) -> Optional[str]:
     return dt.isoformat() if dt.tzinfo else dt.isoformat() + "Z"
 
 
+def track_url(contract_id: str) -> str:
+    return f"{PUBLIC_BASE_URL}/track/{contract_id}?k={make_track_key(contract_id, APPROVAL_SECRET)}"
+
+
+def log_event(db: Session, contract_id: str, kind: str, actor: str, event: str, text: str) -> None:
+    """Add a line to a contract's tracking timeline. Logging must never break a request."""
+    try:
+        db.add(ContractEvent(id="ev_" + uuid.uuid4().hex[:12], contract_id=contract_id,
+                             kind=kind, actor=actor, event=event, text=(text or "")[:300]))
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("could not log contract event")
+
+
 def contract_public(row: Contract) -> dict:
     return {
         "contract_id": row.id,
@@ -1032,19 +1061,22 @@ def contract_public(row: Contract) -> dict:
         "currency": row.currency,
         "expires_at": _iso(row.expires_at),
         "warnings": row.warnings or [],
+        "track_url": track_url(row.id),
     }
 
 
 def expire_if_due(db: Session, row: Contract) -> None:
     """Lazy expiry: an open contract past its deadline becomes EXPIRED when it is read."""
     if row.status in OPEN_STATUSES and row.expires_at is not None and is_expired(row.expires_at):
-        db.execute(
+        res = db.execute(
             update(Contract)
             .where(Contract.id == row.id, Contract.status.in_(list(OPEN_STATUSES)))
             .values(status=EXPIRED)
         )
         db.commit()
         db.refresh(row)
+        if res.rowcount == 1:
+            log_event(db, row.id, "scan", "aci", "EXPIRED", "The contract expired before it was used.")
 
 
 @app.post("/v1/contracts", status_code=201)
@@ -1105,6 +1137,16 @@ def create_contract(
     db.add(row)
     db.commit()
     db.refresh(row)
+    log_event(db, row.id, "scan", "aci", "REQUEST_RECEIVED",
+              f'Request received: "{(row.prompt_text or "")[:150]}"')
+    if row.status == PROPOSED:
+        log_event(db, row.id, "scan", "aci", "WAITING_APPROVAL",
+                  f"Waiting for a person to approve: up to £{(row.amount_cents or 0) / 100:.2f} at {row.merchant}.")
+    elif row.status == CONFIRMED:
+        log_event(db, row.id, "scan", "aci", "AUTO_APPROVED", row.decision_note or "Approved by policy.")
+    else:
+        log_event(db, row.id, "scan", "aci", "REFUSED",
+                  f"Not approved by ACI's rules: {(row.reason or row.status).replace('_', ' ').lower()}.")
     if row.status in (PROPOSED, CONFIRMED) and row.amount_cents and row.expires_at:
         link = None
         if row.status == PROPOSED:
@@ -1170,6 +1212,7 @@ def contract_receipt(contract_id: str, response: Response, db: Session = Depends
             "approver_identity": "self-declared" if row.decision_method != "policy" else "policy",
         },
         "card_id": row.issuer_card_id,
+        "tracking_url": track_url(row.id),
         "timeline": {
             "created_at": _iso(row.created_at),
             "expires_at": _iso(row.expires_at),
@@ -1259,6 +1302,8 @@ def approve_contract(
     row = _move_proposed(db, contract_id, CONFIRMED, confirmed_at=now, decided_at=now,
                          decided_by=clean_approver(body), decision_method=method)
     logger.info("Contract %s approved by %s via %s", row.id, row.decided_by, method)
+    log_event(db, row.id, "scan", "person", "APPROVED",
+              f"Approved by {row.decided_by} ({'approval link' if method == 'signed_link' else 'admin'}).")
     return contract_public(row)
 
 
@@ -1274,6 +1319,7 @@ def reject_contract(
     row = _move_proposed(db, contract_id, DENIED, decided_at=utcnow(),
                          decided_by=clean_approver(body), decision_method=method)
     logger.info("Contract %s denied by %s via %s", row.id, row.decided_by, method)
+    log_event(db, row.id, "scan", "person", "REJECTED", f"Rejected by {row.decided_by}. No card issued.")
     return contract_public(row)
 
 
@@ -1319,6 +1365,8 @@ def claim_contract(
     card_id = credentials.pop("id")
     db.execute(update(Contract).where(Contract.id == cid).values(issuer_card_id=card_id))
     db.commit()
+    log_event(db, cid, "scan", "aci", "CARD_ISSUED",
+              f"Single-use card issued, capped at £{cents / 100:.2f}. Valid for this contract only.")
     return {"contract_id": cid, "status": CARD_ISSUED, "payment_credentials": credentials}
 
 
@@ -1371,7 +1419,84 @@ async def stripe_auth_webhook(request: Request, db: Session = Depends(get_db)):
         logger.exception("stripe-auth failed; declining")
         d = Decision(False, "ERROR")
     logger.info("stripe-auth contract=%s approved=%s reason=%s", cid, d.approved, d.reason)
+    if cid:
+        if d.approved:
+            log_event(db, cid, "scan", "stripe", "PAYMENT_AUTHORISED",
+                      "Payment authorised by the card network, within the contract. The card is now used.")
+        else:
+            log_event(db, cid, "scan", "stripe", "PAYMENT_DECLINED",
+                      f"A payment attempt was declined: {d.reason.replace('_', ' ').lower()}.")
     return JSONResponse({"approved": d.approved}, headers={"Stripe-Version": STRIPE_API_VERSION})
+
+
+class NoteBody(BaseModel):
+    note: str = Field(min_length=1, max_length=300)
+
+
+@app.post("/v1/contracts/{contract_id}/events", status_code=201)
+def add_agent_note(
+    contract_id: str,
+    body: NoteBody,
+    response: Response,
+    agent: Agent = Depends(get_agent),
+    db: Session = Depends(get_db),
+):
+    """The agent narrates what it is doing. Shown on the tracking page as UNVERIFIED."""
+    response.headers["Cache-Control"] = "no-store"
+    row = db.query(Contract).filter(Contract.id == contract_id, Contract.agent_id == agent.id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Contract not found")
+    if row.status not in (PROPOSED, CONFIRMED, CARD_ISSUED, USED):
+        raise HTTPException(status_code=409, detail={"reason": "CONTRACT_CLOSED", "status": row.status})
+    if db.query(ContractEvent).filter(ContractEvent.contract_id == row.id,
+                                      ContractEvent.kind == "note").count() >= 50:
+        raise HTTPException(status_code=429, detail="Too many notes on this contract")
+    note = re.sub(r"[\x00-\x1f\x7f]", " ", body.note).strip()
+    if not note:
+        raise HTTPException(status_code=422, detail="Note is empty")
+    log_event(db, row.id, "note", "agent", "AGENT_NOTE", note)
+    return {"ok": True}
+
+
+TRACK_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Robots-Tag": "noindex",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": ("default-src 'none'; style-src 'unsafe-inline'; "
+                                "script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"),
+    "X-Frame-Options": "DENY",
+}
+
+
+@app.get("/api/track/{contract_id}")
+def track_json(contract_id: str, k: Optional[str] = Query(None), db: Session = Depends(get_db)):
+    if not verify_track_key(k, contract_id, APPROVAL_SECRET):
+        raise HTTPException(status_code=404, detail="Not found")
+    row = db.query(Contract).filter(Contract.id == contract_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Not found")
+    expire_if_due(db, row)
+    events = (db.query(ContractEvent).filter(ContractEvent.contract_id == row.id)
+              .order_by(ContractEvent.at.asc(), ContractEvent.id.asc()).all())
+    return JSONResponse(
+        {
+            "contract_id": row.id,
+            "request": row.prompt_text,
+            "merchant": row.merchant,
+            "max_amount": row.amount_cents / 100 if row.amount_cents is not None else None,
+            "currency": row.currency,
+            "status": row.status,
+            "events": [{"at": _iso(e.at), "kind": e.kind, "actor": e.actor, "text": e.text} for e in events],
+        },
+        headers=TRACK_HEADERS,
+    )
+
+
+@app.get("/track/{contract_id}", response_class=HTMLResponse)
+def track_page(contract_id: str, k: Optional[str] = Query(None)):
+    if not verify_track_key(k, contract_id, APPROVAL_SECRET):
+        raise HTTPException(status_code=404, detail="Not found")
+    return HTMLResponse(render_track_page(contract_id, k), headers=TRACK_HEADERS)
 
 
 app.mount("/", StaticFiles(directory="static", html=True), name="static")

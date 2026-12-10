@@ -36,3 +36,16 @@ def verify_token(token: Optional[str], contract_id: str, secret: str, now: float
     if now >= expires_ts:
         return False
     return hmac.compare_digest(sig, _sign(secret, contract_id, expires_ts))
+
+
+# ----- read-only tracking links -------------------------------------------------
+def make_track_key(contract_id: str, secret: str) -> str:
+    """Key for a contract's public tracking page. Read-only: it cannot approve anything."""
+    msg = f"track:{contract_id}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:40]
+
+
+def verify_track_key(key: Optional[str], contract_id: str, secret: str) -> bool:
+    if not key or not secret or not re.fullmatch(r"[0-9a-f]{40}", key):
+        return False
+    return hmac.compare_digest(key, make_track_key(contract_id, secret))
